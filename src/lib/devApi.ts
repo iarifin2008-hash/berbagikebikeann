@@ -51,7 +51,10 @@ export async function getDevAuthStatus(): Promise<{
       cache: 'no-store',
       headers: authHeaders(),
     });
-    if (!res.ok) return { mode: 'claimed', authenticated: false };
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      return { mode: 'claimed', authenticated: false };
+    }
     const json = (await res.json()) as {
       mode?: DevPinMode;
       authenticated?: boolean;
@@ -181,7 +184,10 @@ export async function fetchServerContent(): Promise<{
 }> {
   try {
     const res = await fetch('/api/content', { cache: 'no-store' });
-    if (!res.ok) return { row: null, error: 'Gagal memuat konten dari server.' };
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      return { row: null, error: 'Gagal memuat konten dari server.' };
+    }
     const json = (await res.json()) as { row?: SiteContentRow | null };
     return { row: json.row ?? null, error: null };
   } catch {

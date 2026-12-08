@@ -38,7 +38,7 @@ import {
   type DevPinMode,
   type StorageBackend,
 } from './lib/devApi';
-import { isSupabaseConfigured, subscribeSiteContent } from './lib/supabase';
+import { isSupabaseConfigured, loadRemoteContent, subscribeSiteContent } from './lib/supabase';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/sections/HeroSection';
 import { AboutSection } from './components/sections/AboutSection';
@@ -212,7 +212,11 @@ export default function App() {
   // ============================================================================
   const fetchAndSyncRemote = useCallback(
     async (showUpdateToast: boolean) => {
-      const { row } = await fetchServerContent();
+      let { row, error } = await fetchServerContent();
+      if (!row && error && isSupabaseConfigured) {
+        const direct = await loadRemoteContent();
+        row = direct.row;
+      }
       if (!row) return;
 
       const remoteVer = Number(row.version);
