@@ -1,0 +1,8 @@
+{
+  "name": "Berbagi Kebikean",
+  "description": "Mengayuh Harapan, Membagi Kebaikan — Komunitas gowes sepeda berbagi makanan untuk sesama di jalanan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
