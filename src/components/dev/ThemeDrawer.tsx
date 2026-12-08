@@ -30,7 +30,7 @@ import type {
   SiteContent,
   ThemeConfig,
 } from '../../types/content';
-import { DEFAULT_THEME, THEME_PRESETS } from '../../data/defaultContent';
+import { DEFAULT_THEME, THEME_PRESETS } from '../../content/defaultContent';
 import { isValidHex } from '../../lib/security';
 import type { DevPinMode, StorageBackend } from '../../lib/devApi';
 import { ContentStudioTab } from './ContentStudioTab';

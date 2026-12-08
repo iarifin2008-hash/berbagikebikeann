@@ -1,6 +1,6 @@
 import type { MetaConfig, ThemeConfig } from '../types/content';
 import { hexToRgbChannels, isValidHex, sanitizeImageUrl } from './security';
-import { DEFAULT_THEME } from '../data/defaultContent';
+import { DEFAULT_THEME } from '../content/defaultContent';
 
 const FONT_STACKS: Record<ThemeConfig['font'], string> = {
   'Plus Jakarta Sans': '"Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif',

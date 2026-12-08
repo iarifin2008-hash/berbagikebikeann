@@ -15,7 +15,7 @@ import type {
   SiteContent,
   ToastMessage,
 } from './types/content';
-import { DEFAULT_CONTENT } from './data/defaultContent';
+import { DEFAULT_CONTENT } from './content/defaultContent';
 import { createItemId, deepMerge } from './lib/security';
 import { applyMetaToDocument, applyThemeToDocument } from './lib/theme';
 import {
