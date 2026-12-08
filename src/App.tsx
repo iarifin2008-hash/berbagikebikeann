@@ -38,7 +38,7 @@ import {
   type DevPinMode,
   type StorageBackend,
 } from './lib/devApi';
-import { isSupabaseConfigured, loadRemoteContent, subscribeSiteContent } from './lib/supabase';
+import { isSupabaseConfigured, subscribeSiteContent } from './lib/supabase';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/sections/HeroSection';
 import { AboutSection } from './components/sections/AboutSection';
@@ -211,13 +211,26 @@ export default function App() {
   // MUAT KONTEN LANGSUNG DARI SUPABASE (/api/content) & REALTIME LINTAS PERANGKAT
   // ============================================================================
   const fetchAndSyncRemote = useCallback(
-    async (showUpdateToast: boolean) => {
-      let { row, error } = await fetchServerContent();
-      if (!row && error && isSupabaseConfigured) {
-        const direct = await loadRemoteContent();
-        row = direct.row;
+    async (showUpdateToast: boolean, allowResetOnEmpty = false) => {
+      const { row, error } = await fetchServerContent();
+      if (error) return;
+
+      if (!row) {
+        if (allowResetOnEmpty && localStampRef.current !== null) {
+          const fallback = structuredClone(DEFAULT_CONTENT);
+          setPublished(fallback);
+          setLocalVersion(null);
+          localStampRef.current = null;
+          if (!isDirtyRef.current) {
+            setDraft(fallback);
+            setDraftBaseVersion(null);
+            if (showUpdateToast) {
+              notify('Konten dikembalikan ke bawaan', 'info');
+            }
+          }
+        }
+        return;
       }
-      if (!row) return;
 
       const remoteVer = Number(row.version);
       const remoteStamp = `${remoteVer}:${row.updated_at || ''}`;
@@ -249,15 +262,16 @@ export default function App() {
   useEffect(() => {
     void fetchAndSyncRemote(false);
 
-    // Jika VITE_SUPABASE_* terpasang, dengarkan juga Supabase Realtime lintas instance server
+    // Langganan Supabase Realtime (INSERT / UPDATE / DELETE) lintas perangkat & server
     const unsubSupabase = isSupabaseConfigured
       ? subscribeSiteContent(
-          () => void fetchAndSyncRemote(true),
-          (status) => {
-            if (status === 'connected') setRealtimeStatus('connected');
-          }
+          (eventType) => void fetchAndSyncRemote(true, eventType === 'DELETE'),
+          (status) => setRealtimeStatus(status)
         )
-      : () => {};
+      : (() => {
+          setRealtimeStatus('unconfigured');
+          return () => {};
+        })();
 
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
@@ -325,12 +339,17 @@ export default function App() {
           }
         }
       },
+      onUpdated: (message) => {
+        setChatMessages((prev) => prev.map((m) => (m.id === message.id ? message : m)));
+      },
       onDeleted: (id) => {
         setChatMessages((prev) => prev.filter((m) => m.id !== id));
       },
       onStatus: (status) => {
         setChatStatus(status);
-        setRealtimeStatus(status);
+        if (!isSupabaseConfigured) {
+          setRealtimeStatus(status);
+        }
       },
       onPresence: (count) => setChatOnline(count),
       onContentUpdated: () => {

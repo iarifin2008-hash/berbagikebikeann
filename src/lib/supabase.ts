@@ -52,6 +52,35 @@ export const isSupabaseConfigured =
   SUPABASE_ANON_KEY.length > 20 &&
   !SUPABASE_ANON_KEY.includes('TEMPEL_');
 
+if (typeof window !== 'undefined') {
+  if (!SUPABASE_URL) {
+    console.error(
+      'VITE_SUPABASE_URL belum diatur di Environment Variables. Menampilkan DEFAULT_CONTENT sebagai cadangan.'
+    );
+  } else if (!isValidSupabaseUrl(SUPABASE_URL)) {
+    console.error(
+      'VITE_SUPABASE_URL tidak valid (harus diawali https://). Menampilkan DEFAULT_CONTENT sebagai cadangan.'
+    );
+  }
+  if (!SUPABASE_ANON_KEY) {
+    console.error(
+      'VITE_SUPABASE_ANON_KEY belum diatur di Environment Variables. Menampilkan DEFAULT_CONTENT sebagai cadangan.'
+    );
+  }
+}
+
+export function isMissingRpcError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  const msg = 'message' in err ? String((err as { message?: unknown }).message ?? '').toLowerCase() : '';
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
+
 let cachedClient: SupabaseClient | null = null;
 
 export function getSupabaseClient(): SupabaseClient | null {
@@ -412,12 +441,11 @@ export async function uploadCompressedImage(
 }
 
 /**
- * Berlangganan Supabase Realtime untuk perubahan baris id='main' pada public.site_content.
- * Sesuai arsitektur: saat event UPDATE diterima, panggil callback onRemoteUpdate()
- * untuk mengambil ulang baris penuh (tidak bergantung pada payload realtime).
+ * Berlangganan Supabase Realtime (INSERT, UPDATE, DELETE) untuk baris id='main' pada public.site_content.
+ * Saat event diterima atau setelah reconnect, panggil onRemoteUpdate() untuk menyinkronkan data penuh.
  */
 export function subscribeSiteContent(
-  onRemoteUpdate: () => void,
+  onRemoteUpdate: (eventType?: 'INSERT' | 'UPDATE' | 'DELETE' | 'RECONNECT') => void,
   onStatusChange: (status: RealtimeStatus) => void
 ): () => void {
   const client = getSupabaseClient();
@@ -428,6 +456,9 @@ export function subscribeSiteContent(
 
   let active = true;
   let reconnectTimer: number | null = null;
+  let reconnectAttempt = 0;
+  let hadConnectedOnce = false;
+  let isCurrentlyConnected = false;
   let channel: RealtimeChannel | null = null;
 
   const teardown = () => {
@@ -440,6 +471,17 @@ export function subscribeSiteContent(
       channel = null;
       void client.removeChannel(ch);
     }
+    isCurrentlyConnected = false;
+  };
+
+  const scheduleReconnect = () => {
+    if (!active || reconnectTimer !== null || !navigator.onLine) return;
+    const delay = Math.min(1500 * Math.pow(1.6, reconnectAttempt), 15_000);
+    reconnectAttempt += 1;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
   };
 
   const connect = () => {
@@ -447,51 +489,66 @@ export function subscribeSiteContent(
     teardown();
     onStatusChange('connecting');
 
-    channel = client
-      .channel('site-content')
+    const ch = client
+      .channel('site-content-live')
       .on(
         'postgres_changes',
         {
-          event: 'UPDATE',
+          event: '*',
           schema: 'public',
           table: 'site_content',
           filter: 'id=eq.main',
         },
-        () => {
-          if (active) onRemoteUpdate();
+        (payload) => {
+          if (!active) return;
+          const ev = payload.eventType;
+          if (ev === 'INSERT' || ev === 'UPDATE' || ev === 'DELETE') {
+            onRemoteUpdate(ev);
+          } else {
+            onRemoteUpdate();
+          }
         }
       )
       .subscribe((status) => {
-        if (!active) return;
+        if (!active || channel !== ch) return;
         if (status === 'SUBSCRIBED') {
+          const wasReconnect = hadConnectedOnce || reconnectAttempt > 0;
+          hadConnectedOnce = true;
+          isCurrentlyConnected = true;
+          reconnectAttempt = 0;
           onStatusChange('connected');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-          onStatusChange('disconnected');
-          if (reconnectTimer === null && navigator.onLine) {
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = null;
-              connect();
-            }, 3500);
+          if (wasReconnect) {
+            onRemoteUpdate('RECONNECT');
           }
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          isCurrentlyConnected = false;
+          onStatusChange('disconnected');
+          scheduleReconnect();
         }
       });
+
+    channel = ch;
   };
 
   const handleOnline = () => {
     if (!active) return;
-    onRemoteUpdate();
+    reconnectAttempt = 0;
+    onRemoteUpdate('RECONNECT');
     connect();
   };
 
   const handleOffline = () => {
     if (!active) return;
+    isCurrentlyConnected = false;
     onStatusChange('disconnected');
   };
 
   const handleVisibility = () => {
-    if (!active) return;
-    if (document.visibilityState === 'visible') {
-      onRemoteUpdate();
+    if (!active || document.visibilityState !== 'visible') return;
+    onRemoteUpdate('RECONNECT');
+    if (!isCurrentlyConnected && navigator.onLine) {
+      reconnectAttempt = 0;
+      connect();
     }
   };
 

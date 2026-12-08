@@ -16,7 +16,7 @@ import {
   getSupabaseClient,
   isSupabaseConfigured,
 } from './supabase';
-import { getDevBearerToken } from './devApi';
+import { deleteMessageViaRpc, getDevBearerToken, getDevRpcToken } from './devApi';
 
 export type ChatTransport = 'supabase' | 'websocket';
 export type ChatConnectionStatus = 'connecting' | 'connected' | 'disconnected';
@@ -24,6 +24,7 @@ export type ChatConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 export interface ChatSubscriptionHandlers {
   onInit: (messages: CommunityMessage[], transport: ChatTransport) => void;
   onCreated: (message: CommunityMessage, isRemote: boolean) => void;
+  onUpdated?: (message: CommunityMessage) => void;
   onDeleted: (id: string) => void;
   onStatus: (status: ChatConnectionStatus) => void;
   onPresence: (onlineCount: number) => void;
@@ -125,6 +126,10 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
   let reconnectTimer: number | null = null;
   let reconnectAttempt = 0;
   let sbChannel: RealtimeChannel | null = null;
+  let sbReconnectTimer: number | null = null;
+  let sbReconnectAttempt = 0;
+  let sbHadConnectedOnce = false;
+  let sbIsConnected = false;
 
   const fetchViaRest = async () => {
     try {
@@ -237,9 +242,34 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
     }, delay);
   };
 
+  const teardownSupabaseChannel = () => {
+    if (sbReconnectTimer !== null) {
+      window.clearTimeout(sbReconnectTimer);
+      sbReconnectTimer = null;
+    }
+    if (sbChannel) {
+      const client = getSupabaseClient();
+      const ch = sbChannel;
+      sbChannel = null;
+      if (client) void client.removeChannel(ch);
+    }
+    sbIsConnected = false;
+  };
+
+  const scheduleSupabaseReconnect = () => {
+    if (!active || sbReconnectTimer !== null || !navigator.onLine) return;
+    const delay = Math.min(1500 * Math.pow(1.6, sbReconnectAttempt), 15_000);
+    sbReconnectAttempt += 1;
+    sbReconnectTimer = window.setTimeout(() => {
+      sbReconnectTimer = null;
+      connectSupabaseRealtime();
+    }, delay);
+  };
+
   const connectSupabaseRealtime = () => {
     const client = getSupabaseClient();
     if (!client || !active) return;
+    teardownSupabaseChannel();
     handlers.onStatus('connecting');
 
     const presenceKey =
@@ -247,7 +277,7 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
         ? crypto.randomUUID()
         : `visitor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    sbChannel = client
+    const ch = client
       .channel('community-messages-live', {
         config: { presence: { key: presenceKey } },
       })
@@ -265,39 +295,66 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
       )
       .on(
         'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'community_messages' },
+        (payload) => {
+          if (!active) return;
+          const msg = normalizeMessage(payload.new);
+          if (msg) {
+            if (handlers.onUpdated) handlers.onUpdated(msg);
+            else void fetchViaSupabase();
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
         { event: 'DELETE', schema: 'public', table: 'community_messages' },
         (payload) => {
           if (!active) return;
           const oldId = (payload.old as Record<string, unknown> | null)?.id;
           if (oldId !== undefined && oldId !== null) {
             handlers.onDeleted(String(oldId));
+          } else {
+            void fetchViaSupabase();
           }
         }
       )
       .on('presence', { event: 'sync' }, () => {
-        if (!active || !sbChannel) return;
-        const state = sbChannel.presenceState();
+        if (!active || sbChannel !== ch) return;
+        const state = ch.presenceState();
         handlers.onPresence(Math.max(1, Object.keys(state).length));
       })
       .subscribe(async (status) => {
-        if (!active) return;
+        if (!active || sbChannel !== ch) return;
         if (status === 'SUBSCRIBED') {
+          const wasReconnect = sbHadConnectedOnce || sbReconnectAttempt > 0;
+          sbHadConnectedOnce = true;
+          sbIsConnected = true;
+          sbReconnectAttempt = 0;
           handlers.onStatus('connected');
+          if (wasReconnect) {
+            void fetchViaSupabase();
+          }
           try {
-            await sbChannel?.track({ joined_at: new Date().toISOString() });
+            await ch.track({ joined_at: new Date().toISOString() });
           } catch {
             // Presence opsional
           }
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          sbIsConnected = false;
           handlers.onStatus('disconnected');
+          scheduleSupabaseReconnect();
         }
       });
+
+    sbChannel = ch;
   };
 
   const handleOnline = () => {
     if (!active) return;
     if (transport === 'supabase') {
+      sbReconnectAttempt = 0;
       void fetchViaSupabase();
+      connectSupabaseRealtime();
     } else {
       void fetchViaRest();
       connectWebSocket();
@@ -306,6 +363,7 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
 
   const handleOffline = () => {
     if (!active) return;
+    sbIsConnected = false;
     handlers.onStatus('disconnected');
   };
 
@@ -313,6 +371,10 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
     if (!active || document.visibilityState !== 'visible') return;
     if (transport === 'supabase') {
       void fetchViaSupabase();
+      if (!sbIsConnected && navigator.onLine) {
+        sbReconnectAttempt = 0;
+        connectSupabaseRealtime();
+      }
     } else {
       void fetchViaRest();
       if (!ws || ws.readyState === WebSocket.CLOSED) {
@@ -363,12 +425,7 @@ export function connectCommunityChat(handlers: ChatSubscriptionHandlers): {
         }
         ws = null;
       }
-      if (sbChannel) {
-        const client = getSupabaseClient();
-        const ch = sbChannel;
-        sbChannel = null;
-        if (client) void client.removeChannel(ch);
-      }
+      teardownSupabaseChannel();
     },
   };
 }
@@ -389,24 +446,69 @@ export async function sendCommunityMessage(
   if (transport === 'supabase') {
     const client = getSupabaseClient();
     if (!client) return { ok: false, error: 'Koneksi Supabase tidak tersedia.' };
+
+    const generatedId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `msg_${crypto.randomUUID()}`
+        : `msg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    const isAutoIdError = (err: { code?: string; message?: string } | null): boolean => {
+      if (!err) return false;
+      const code = String(err.code ?? '');
+      const msg = String(err.message ?? '').toLowerCase();
+      return (
+        code === '22P02' ||
+        code === '428C9' ||
+        msg.includes('invalid input syntax') ||
+        msg.includes('non-default value') ||
+        msg.includes('generated column')
+      );
+    };
+
+    const isMissingCityError = (err: { code?: string; message?: string } | null): boolean => {
+      if (!err) return false;
+      const msg = String(err.message ?? '').toLowerCase();
+      return msg.includes('city') && (msg.includes('column') || msg.includes('schema cache'));
+    };
+
     try {
-      const insertWithCity = await client
+      const attempt1 = await client
         .from('community_messages')
-        .insert({ sender, city, category: payload.category, body })
+        .insert({ id: generatedId, sender, city, category: payload.category, body })
         .select('id, sender, city, category, body, created_at')
         .single();
 
-      let data: Record<string, unknown> | null = insertWithCity.data as Record<string, unknown> | null;
-      let error = insertWithCity.error;
+      let data: Record<string, unknown> | null = attempt1.data as Record<string, unknown> | null;
+      let error = attempt1.error;
 
-      if (error && error.message?.toLowerCase().includes('city')) {
-        const retry = await client
+      if (error && isMissingCityError(error)) {
+        const retryNoCity = await client
           .from('community_messages')
-          .insert({ sender, category: payload.category, body })
+          .insert({ id: generatedId, sender, category: payload.category, body })
           .select('id, sender, category, body, created_at')
           .single();
-        data = retry.data as Record<string, unknown> | null;
-        error = retry.error;
+        data = retryNoCity.data as Record<string, unknown> | null;
+        error = retryNoCity.error;
+      }
+
+      if (error && isAutoIdError(error)) {
+        const retryAutoId = await client
+          .from('community_messages')
+          .insert({ sender, city, category: payload.category, body })
+          .select('id, sender, city, category, body, created_at')
+          .single();
+        data = retryAutoId.data as Record<string, unknown> | null;
+        error = retryAutoId.error;
+
+        if (error && isMissingCityError(error)) {
+          const retryAutoIdNoCity = await client
+            .from('community_messages')
+            .insert({ sender, category: payload.category, body })
+            .select('id, sender, category, body, created_at')
+            .single();
+          data = retryAutoIdNoCity.data as Record<string, unknown> | null;
+          error = retryAutoIdNoCity.error;
+        }
       }
 
       if (error || !data) {
@@ -437,7 +539,10 @@ export async function sendCommunityMessage(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sender, city, category: payload.category, body }),
     });
-    const json = (await res.json()) as { message?: unknown; error?: string };
+    const ct = res.headers.get('content-type') || '';
+    const json = ct.includes('application/json')
+      ? ((await res.json().catch(() => ({}))) as { message?: unknown; error?: string })
+      : {};
     if (!res.ok) {
       return { ok: false, error: json.error || 'Gagal mengirim pesan. Silakan coba lagi.' };
     }
@@ -457,9 +562,14 @@ export async function deleteCommunityMessage(
   transport: ChatTransport,
   id: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  // 1. Jika login via Supabase RPC (bekerja identik di Vercel & AI Studio)
+  if (getDevRpcToken() && isSupabaseConfigured) {
+    return deleteMessageViaRpc(id);
+  }
+
   const devToken = getDevBearerToken();
 
-  // Jika login via PIN, selalu hapus lewat server Express agar diverifikasi & dihapus via supabaseAdmin
+  // 2. Jika sesi Supabase Auth (tanpa PIN)
   if (transport === 'supabase' && !devToken) {
     const client = getSupabaseClient();
     if (!client) return { ok: false, error: 'Koneksi Supabase tidak tersedia.' };
@@ -474,6 +584,7 @@ export async function deleteCommunityMessage(
     }
   }
 
+  // 3. Fallback Express server (/api/messages/:id)
   try {
     const session = devToken ? null : await getCurrentSession();
     const token = devToken ?? session?.access_token;

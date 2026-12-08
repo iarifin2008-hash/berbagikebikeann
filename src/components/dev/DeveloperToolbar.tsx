@@ -59,10 +59,12 @@ export function DeveloperToolbar({
 
   const statusMeta =
     realtimeStatus === 'connected'
-      ? { dot: 'bg-emerald-400', label: 'Realtime tersambung' }
+      ? { dot: 'bg-emerald-400', label: 'Tersambung' }
       : realtimeStatus === 'connecting'
-        ? { dot: 'bg-amber-400', label: 'Menyambung...' }
-        : { dot: 'bg-rose-400', label: 'Realtime terputus' };
+        ? { dot: 'bg-amber-400', label: 'Menyambungkan...' }
+        : realtimeStatus === 'unconfigured'
+          ? { dot: 'bg-slate-400', label: 'Supabase belum diatur' }
+          : { dot: 'bg-rose-400', label: 'Terputus' };
 
   if (collapsed) {
     return (

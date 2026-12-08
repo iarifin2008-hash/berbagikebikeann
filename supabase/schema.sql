@@ -31,13 +31,14 @@ alter table public.site_content_history enable row level security;
 
 -- 3. DINDING PESAN / TITIP SALAM LIVE (dengan kolom opsional domisili/city)
 create table if not exists public.community_messages (
-  id text primary key,
+  id text primary key default ('msg_' || gen_random_uuid()::text),
   sender text not null check (char_length(sender) between 1 and 40),
   city text not null default '' check (char_length(city) <= 40),
   category text not null default 'Titip Salam' check (char_length(category) <= 30),
   body text not null check (char_length(body) between 1 and 400),
   created_at timestamptz not null default now()
 );
+alter table public.community_messages alter column id set default ('msg_' || gen_random_uuid()::text);
 alter table public.community_messages add column if not exists city text not null default '';
 alter table public.community_messages enable row level security;
 
